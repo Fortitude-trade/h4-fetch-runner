@@ -113,4 +113,4 @@ jobs:
           name: bundle-${{ matrix.inst }}
           path: enc/
           if-no-files-found: ignore
-          retention-days: 2
+          retention-days: 14
