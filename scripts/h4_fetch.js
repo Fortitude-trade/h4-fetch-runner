@@ -29,28 +29,8 @@ const T0 = Date.now();
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const ts = () => new Date().toISOString().slice(11, 19);
 
-// Per-attempt record of every HTTP outcome, and a fetch wrapper that refuses to hide a block.
-let seen = [];
-if (typeof globalThis.fetch === 'function') {
-  const orig = globalThis.fetch.bind(globalThis);
-  globalThis.fetch = async (...args) => {
-    const u = String((args[0] && args[0].url) || args[0]);
-    let r;
-    try {
-      r = await orig(...args);
-    } catch (e) {
-      const c = e && e.cause;
-      const why = String((c && (c.code || c.message)) || e.message).slice(0, 100);
-      seen.push('NETERR ' + why);
-      if (DEBUG) console.log(ts(), 'NETERR', why, u.slice(-58));
-      throw e;
-    }
-    seen.push(String(r.status));
-    if (DEBUG) console.log(ts(), 'HTTP', r.status, r.headers.get('content-length') || '-', u.slice(-58));
-    if (r.status !== 200 && r.status !== 404) throw new Error(`HTTP ${r.status}`);
-    return r;
-  };
-}
+// Per-attempt record of every HTTP outcome; the wrapper refuses to hide a block and remembers clean months (see fetch_guard.js).
+const guard = require('./fetch_guard.js').install({ debug: DEBUG, log: console.log, ts });
 
 function summarise(list) {
   const c = {};
@@ -84,7 +64,7 @@ async function main() {
       const file = path.join(OUT, `${inst}-${y}-h4.json`);
       if (fs.existsSync(file)) { console.log(ts(), inst, y, 'already present'); continue; }
       for (let attempt = 1; ; attempt++) {
-        seen = [];
+        guard.resetSeen();
         let problem = null, out = null;
         try {
           const rates = await getHistoricalRates({
@@ -99,16 +79,16 @@ async function main() {
             open: +r.open, high: +r.high, low: +r.low, close: +r.close,
             volume: r.volume == null ? 0 : +r.volume,
           }));
-          const bad = seen.filter(s => s !== '200' && s !== '404');
+          const bad = guard.getSeen().filter(s => s !== '200' && s !== '404');
           if (bad.length) problem = `non-clean responses (${summarise(bad)})`;
-          else if (out.length === 0) problem = `0 bars (${summarise(seen)})`;
+          else if (out.length === 0) problem = `0 bars (${summarise(guard.getSeen())})`;
         } catch (e) {
           const c = e && e.cause;
-          problem = `${String(e && e.message).slice(0, 60)}${c ? ' | ' + (c.code || '') + ' ' + String(c.message || c).slice(0, 80) : ''} (${summarise(seen)})`;
+          problem = `${String(e && e.message).slice(0, 60)}${c ? ' | ' + (c.code || '') + ' ' + String(c.message || c).slice(0, 80) : ''} (${summarise(guard.getSeen())})`;
         }
         if (!problem) {
           fs.writeFileSync(file, JSON.stringify(out));
-          console.log(ts(), inst, y, `OK ${out.length} (${summarise(seen)})`);
+          console.log(ts(), inst, y, `OK ${out.length} (${summarise(guard.getSeen())})`);
           break;
         }
         const left = MAX_RUNTIME - (Date.now() - T0);
