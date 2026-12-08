@@ -1,0 +1,78 @@
+# One short job per instrument-year, so every job gets its own runner IP. A job stops at the first sustained block
+# (short wait, ~25 min budget) instead of sitting on a throttled address for hours. Failed pairs are simply re-dispatched.
+name: fetch-pairs
+
+on:
+  workflow_dispatch:
+    inputs:
+      pairs:
+        description: "comma list of instrument:year, e.g. xagusd:2004,btcusd:2018"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.p.outputs.list }}
+    steps:
+      - id: p
+        env:
+          PAIRS: ${{ inputs.pairs }}
+        run: |
+          echo "list=$(printf '%s' "$PAIRS" | tr -d ' ' | jq -Rc 'split(",") | map(select(test("^[a-z0-9]+:[0-9]{4}$")))')" >> "$GITHUB_OUTPUT"
+
+  fetch:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        pair: ${{ fromJSON(needs.plan.outputs.list) }}
+    steps:
+      - id: split
+        run: |
+          echo "inst=${PAIR%%:*}" >> "$GITHUB_OUTPUT"
+          echo "year=${PAIR##*:}" >> "$GITHUB_OUTPUT"
+        env:
+          PAIR: ${{ matrix.pair }}
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install the pinned library
+        run: npm init -y >/dev/null && npm install dukascopy-node@1.46.4 undici@6.21.0 --no-audit --no-fund
+      - name: Fetch this one instrument-year
+        env:
+          INSTRUMENTS: ${{ steps.split.outputs.inst }}
+          FROM_YEAR: ${{ steps.split.outputs.year }}
+          TO_YEAR: ${{ steps.split.outputs.year }}
+          OUT_DIR: ${{ github.workspace }}/out
+          MAX_RUNTIME_MS: "1500000"
+          WAIT_MS: "60000"
+        run: node scripts/h4_fetch.js
+      - name: Encrypt what was fetched (key never printed)
+        if: ${{ always() }}
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          mkdir -p enc
+          if [ -d out ] && [ -n "$(ls -A out)" ]; then
+            tar czf - -C out . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_KEY -out "enc/${{ steps.split.outputs.inst }}-${{ steps.split.outputs.year }}.tgz.enc"
+          else
+            echo "nothing fetched"
+          fi
+      - name: Upload the encrypted bundle
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ steps.split.outputs.inst }}-${{ steps.split.outputs.year }}
+          path: enc/
+          if-no-files-found: ignore
+          retention-days: 14
